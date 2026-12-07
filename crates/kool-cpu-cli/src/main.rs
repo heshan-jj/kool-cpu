@@ -33,6 +33,12 @@ fn cmd_status(backend: &dyn Backend) {
         None => println!("Temp: unavailable ({})", t.temp_source),
     }
     println!("Cap:  {}", fmt_cap(t.cap_mhz));
+    if let Some(m) = t.live_mhz {
+        println!("Clk:  {:.2} GHz ({m} MHz)", m as f32 / 1000.0);
+    }
+    if let Some(load) = t.cpu_load_pct {
+        println!("Load: {load:.1}%");
+    }
     let pwr = match t.power_source {
         PowerSource::Ac => "Plugged in (AC)",
         PowerSource::Battery => "On battery",

@@ -9,6 +9,7 @@ use kool_cpu_backend::native_backend;
 use kool_cpu_core::{AutoAction, AutoConfig, AutoController, Backend, PowerSource, Telemetry};
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -17,6 +18,8 @@ use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
 
 const HISTORY_LEN: usize = 60;
 const POLL_SECS: u64 = 2;
@@ -53,6 +56,11 @@ struct SettingsDto {
     ac_dc_enabled: bool,
     ac_cap_mhz: Option<u32>,
     dc_cap_mhz: Option<u32>,
+    hotkey_enabled: bool,
+    hotkey: String,
+    toast_enabled: bool,
+    quiet_mhz: u32,
+    balanced_mhz: u32,
 }
 
 impl From<&settings::AppSettings> for SettingsDto {
@@ -65,6 +73,11 @@ impl From<&settings::AppSettings> for SettingsDto {
             ac_dc_enabled: s.ac_dc_enabled,
             ac_cap_mhz: s.ac_cap_mhz,
             dc_cap_mhz: s.dc_cap_mhz,
+            hotkey_enabled: s.hotkey_enabled,
+            hotkey: s.hotkey.clone(),
+            toast_enabled: s.toast_enabled,
+            quiet_mhz: s.quiet_mhz,
+            balanced_mhz: s.balanced_mhz,
         }
     }
 }
@@ -102,6 +115,8 @@ struct UiSnapshot {
     cpu_name: String,
     temp_c: Option<f32>,
     cap_mhz: Option<u32>,
+    live_mhz: Option<u32>,
+    cpu_load_pct: Option<f32>,
     power_source: &'static str,
     history: Vec<f32>,
     auto_enabled: bool,
@@ -150,23 +165,27 @@ impl SharedState {
     }
 
     fn snapshot(&self) -> UiSnapshot {
-        let (cpu_name, temp_c, cap_mhz, power_source) = match &self.telemetry {
+        let (cpu_name, temp_c, cap_mhz, live_mhz, cpu_load_pct, power_source) = match &self.telemetry {
             Some(t) => (
                 t.cpu_name.clone(),
                 t.temp_c,
                 t.cap_mhz,
+                t.live_mhz,
+                t.cpu_load_pct,
                 match t.power_source {
                     PowerSource::Ac => "Ac",
                     PowerSource::Battery => "Battery",
                     PowerSource::Unknown => "Unknown",
                 },
             ),
-            None => (String::new(), None, None, "Unknown"),
+            None => (String::new(), None, None, None, None, "Unknown"),
         };
         UiSnapshot {
             cpu_name,
             temp_c,
             cap_mhz,
+            live_mhz,
+            cpu_load_pct,
             power_source,
             history: self.history.iter().copied().collect(),
             auto_enabled: self.auto_enabled,
@@ -182,12 +201,19 @@ impl SharedState {
     }
 }
 
+struct TrayMenuRefs {
+    quiet: MenuItem<tauri::Wry>,
+    balanced: MenuItem<tauri::Wry>,
+}
+
 struct AppSync {
     state: Mutex<SharedState>,
     wake: Condvar,
     quitting: AtomicBool,
     relaunch_ready: AtomicBool,
     last_tray_click: Mutex<Option<Instant>>,
+    active_shortcut: Mutex<Option<Shortcut>>,
+    tray_items: Mutex<Option<TrayMenuRefs>>,
 }
 
 impl AppSync {
@@ -199,6 +225,8 @@ impl AppSync {
             quitting: AtomicBool::new(false),
             relaunch_ready: AtomicBool::new(false),
             last_tray_click: Mutex::new(None),
+            active_shortcut: Mutex::new(None),
+            tray_items: Mutex::new(None),
         })
     }
 
@@ -372,6 +400,10 @@ fn spawn_worker(sync: Arc<AppSync>, app: AppHandle) {
                                     s.status = format!("{pwr_label} — switched to {cap_label}");
                                     s.is_error = false;
                                     controller = None;
+                                    drop(s);
+                                    if last_power.is_some() {
+                                        send_toast(&app, &sync, &format!("{pwr_label} — {cap_label}"));
+                                    }
                                 }
                                 Err(e) => {
                                     let mut s = sync.state.lock().unwrap();
@@ -506,6 +538,118 @@ fn set_auto(
     sync.emit(&app);
 }
 
+fn send_toast(app: &AppHandle, sync: &AppSync, body: &str) {
+    if !sync.state.lock().unwrap().settings.toast_enabled {
+        return;
+    }
+    let _ = app.notification().builder().title("kool-cpu").body(body).show();
+}
+
+fn parse_shortcut(spec: &str) -> Result<Shortcut, String> {
+    let sc = Shortcut::from_str(spec).map_err(|_| format!("Invalid shortcut: {spec}"))?;
+    if sc.mods.is_empty() {
+        return Err("Hotkey must include Ctrl, Alt, or Shift".into());
+    }
+    Ok(sc)
+}
+
+fn cycle_next_cap(cur: Option<u32>, quiet_mhz: u32, balanced_mhz: u32) -> (Option<u32>, String) {
+    if cur == Some(quiet_mhz) {
+        (Some(balanced_mhz), format!("Balanced ({:.2} GHz)", balanced_mhz as f32 / 1000.0))
+    } else if cur == Some(balanced_mhz) {
+        (None, "Max (Full speed)".into())
+    } else {
+        (Some(quiet_mhz), format!("Quiet ({:.2} GHz)", quiet_mhz as f32 / 1000.0))
+    }
+}
+
+fn set_registered_hotkey(app: &AppHandle, sync: &AppSync, spec: Option<&str>) -> Result<(), String> {
+    let mgr = app.global_shortcut();
+    let mut active = sync.active_shortcut.lock().unwrap();
+    let prev = *active;
+
+    let next = match spec {
+        Some(s) => Some(parse_shortcut(s)?),
+        None => None,
+    };
+
+    if prev == next {
+        return Ok(());
+    }
+
+    if let Some(old) = prev {
+        let _ = mgr.unregister(old);
+        *active = None;
+    }
+
+    if let Some(sc) = next {
+        if let Err(e) = mgr.register(sc) {
+            // Roll back to previous shortcut so the user isn't left without one.
+            if let Some(old) = prev {
+                if mgr.register(old).is_ok() {
+                    *active = Some(old);
+                }
+            }
+            return Err(format!("Could not register hotkey: {e}"));
+        }
+        *active = Some(sc);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_hotkey(shortcut: String, app: AppHandle, sync: State<'_, Arc<AppSync>>) {
+    let trimmed = shortcut.trim().to_string();
+    let enabled = sync.state.lock().unwrap().settings.hotkey_enabled;
+    let res = if enabled {
+        set_registered_hotkey(&app, &sync, Some(&trimmed))
+    } else {
+        parse_shortcut(&trimmed).map(|_| ())
+    };
+    {
+        let mut s = sync.state.lock().unwrap();
+        match res {
+            Ok(()) => {
+                s.settings.hotkey = trimmed.clone();
+                let _ = s.settings.save();
+                s.status = format!("Global hotkey set to {trimmed}");
+                s.is_error = false;
+            }
+            Err(e) => {
+                s.status = e;
+                s.is_error = true;
+            }
+        }
+    }
+    sync.emit(&app);
+}
+
+#[tauri::command]
+fn set_profile_speeds(quiet_mhz: u32, balanced_mhz: u32, app: AppHandle, sync: State<'_, Arc<AppSync>>) {
+    let q = quiet_mhz.clamp(800, 5500);
+    let b = balanced_mhz.clamp(800, 5500);
+    {
+        let mut s = sync.state.lock().unwrap();
+        let old_q = s.settings.quiet_mhz;
+        let old_b = s.settings.balanced_mhz;
+        s.settings.quiet_mhz = q;
+        s.settings.balanced_mhz = b;
+        // Keep AC/Battery assignments in sync if they pointed at the old Quiet/Balanced speed.
+        if s.settings.ac_cap_mhz == Some(old_q) { s.settings.ac_cap_mhz = Some(q); }
+        else if s.settings.ac_cap_mhz == Some(old_b) { s.settings.ac_cap_mhz = Some(b); }
+        if s.settings.dc_cap_mhz == Some(old_q) { s.settings.dc_cap_mhz = Some(q); }
+        else if s.settings.dc_cap_mhz == Some(old_b) { s.settings.dc_cap_mhz = Some(b); }
+        let _ = s.settings.save();
+        s.status = format!("Profile speeds updated (Quiet {:.1} GHz · Balanced {:.1} GHz)", q as f32 / 1000.0, b as f32 / 1000.0);
+        s.is_error = false;
+    }
+    if let Some(items) = sync.tray_items.lock().unwrap().as_ref() {
+        let _ = items.quiet.set_text(format!("Quiet ({:.1} GHz)", q as f32 / 1000.0));
+        let _ = items.balanced.set_text(format!("Balanced ({:.1} GHz)", b as f32 / 1000.0));
+    }
+    sync.emit(&app);
+}
+
 #[tauri::command]
 fn update_setting(key: String, value: bool, app: AppHandle, sync: State<'_, Arc<AppSync>>) {
     let mut wake = false;
@@ -564,6 +708,44 @@ fn update_setting(key: String, value: bool, app: AppHandle, sync: State<'_, Arc<
                     "CPU throttle will reset to full speed on exit"
                 } else {
                     "CPU cap will persist after exit"
+                }
+                .into();
+                s.is_error = false;
+            }
+            "hotkey_enabled" => {
+                let spec = s.settings.hotkey.clone();
+                drop(s);
+                let res = set_registered_hotkey(&app, &sync, if value { Some(spec.as_str()) } else { None });
+                let mut s = sync.state.lock().unwrap();
+                match res {
+                    Ok(()) => {
+                        s.settings.hotkey_enabled = value;
+                        s.status = if value {
+                            format!("Global hotkey enabled ({spec})")
+                        } else {
+                            "Global hotkey disabled".into()
+                        };
+                        s.is_error = false;
+                    }
+                    Err(e) => {
+                        s.status = e;
+                        s.is_error = true;
+                    }
+                }
+                if let Err(e) = s.settings.save() {
+                    s.status = e;
+                    s.is_error = true;
+                }
+                drop(s);
+                sync.emit(&app);
+                return;
+            }
+            "toast_enabled" => {
+                s.settings.toast_enabled = value;
+                s.status = if value {
+                    "Toast notifications enabled"
+                } else {
+                    "Toast notifications disabled"
                 }
                 .into();
                 s.is_error = false;
@@ -646,8 +828,40 @@ fn main() {
     let sync_setup = Arc::clone(&sync);
     let sync_win = Arc::clone(&sync);
     let sync_exit = Arc::clone(&sync);
+    let sync_hotkey = Arc::clone(&sync);
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, shortcut, event| {
+                    let matched = sync_hotkey
+                        .active_shortcut
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|s| &s == shortcut);
+                    if event.state() == ShortcutState::Pressed && matched {
+                        let (cur, q, b, hk) = {
+                            let s = sync_hotkey.state.lock().unwrap();
+                            (
+                                s.telemetry.as_ref().and_then(|t| t.cap_mhz),
+                                s.settings.quiet_mhz,
+                                s.settings.balanced_mhz,
+                                s.settings.hotkey.clone(),
+                            )
+                        };
+                        let (next_cap, label) = cycle_next_cap(cur, q, b);
+                        sync_hotkey.request_cap(app, next_cap, true, true);
+                        {
+                            let mut s = sync_hotkey.state.lock().unwrap();
+                            s.status = format!("Hotkey ({hk}) — switched to {label}");
+                        }
+                        sync_hotkey.emit(app);
+                        send_toast(app, &sync_hotkey, &format!("Switched to {label}"));
+                    }
+                })
+                .build(),
+        )
         .manage(Arc::clone(&sync))
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -655,6 +869,8 @@ fn main() {
             set_auto,
             update_setting,
             set_power_profile,
+            set_hotkey,
+            set_profile_speeds,
             check_updates,
             install_update,
         ])
@@ -673,12 +889,18 @@ fn main() {
             // Build native system tray with live temperature icon
             let show_i = MenuItem::with_id(app, "show", "Show kool-cpu", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
-            let quiet_i = MenuItem::with_id(app, "quiet", "Quiet (2.4 GHz)", true, None::<&str>)?;
-            let bal_i = MenuItem::with_id(app, "balanced", "Balanced (3.1 GHz)", true, None::<&str>)?;
+            let quiet_lbl = format!("Quiet ({:.1} GHz)", app_settings.quiet_mhz as f32 / 1000.0);
+            let bal_lbl = format!("Balanced ({:.1} GHz)", app_settings.balanced_mhz as f32 / 1000.0);
+            let quiet_i = MenuItem::with_id(app, "quiet", quiet_lbl, true, None::<&str>)?;
+            let bal_i = MenuItem::with_id(app, "balanced", bal_lbl, true, None::<&str>)?;
             let max_i = MenuItem::with_id(app, "max", "Max (Full speed)", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &sep1, &quiet_i, &bal_i, &max_i, &sep2, &quit_i])?;
+            *sync_setup.tray_items.lock().unwrap() = Some(TrayMenuRefs {
+                quiet: quiet_i.clone(),
+                balanced: bal_i.clone(),
+            });
 
             let sync_menu = Arc::clone(&sync_setup);
             let sync_click = Arc::clone(&sync_setup);
@@ -691,8 +913,14 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, ev| match ev.id.as_ref() {
                     "show" => show_main_window(app),
-                    "quiet" => sync_menu.request_cap(app, Some(2400), true, true),
-                    "balanced" => sync_menu.request_cap(app, Some(3100), true, true),
+                    "quiet" => {
+                        let mhz = sync_menu.state.lock().unwrap().settings.quiet_mhz;
+                        sync_menu.request_cap(app, Some(mhz), true, true);
+                    }
+                    "balanced" => {
+                        let mhz = sync_menu.state.lock().unwrap().settings.balanced_mhz;
+                        sync_menu.request_cap(app, Some(mhz), true, true);
+                    }
                     "max" => sync_menu.request_cap(app, None, true, true),
                     "quit" => {
                         sync_menu.quitting.store(true, Ordering::SeqCst);
@@ -731,6 +959,14 @@ fn main() {
 
             if !app_settings.show_in_tray {
                 let _ = tray.set_visible(false);
+            }
+
+            if app_settings.hotkey_enabled {
+                if let Err(e) = set_registered_hotkey(&handle, &sync_setup, Some(&app_settings.hotkey)) {
+                    let mut s = sync_setup.state.lock().unwrap();
+                    s.status = e;
+                    s.is_error = true;
+                }
             }
 
             // Apply initial remembered speed (unless AC/Battery switching will apply immediately)

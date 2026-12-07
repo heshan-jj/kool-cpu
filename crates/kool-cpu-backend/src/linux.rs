@@ -4,20 +4,28 @@
 use kool_cpu_core::{Backend, PowerSource, Telemetry};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const PREFERRED_HWMON: &[&str] = &["coretemp", "k10temp", "zenpower", "cpu_thermal"];
 
 pub struct LinuxBackend {
     sys_root: PathBuf,
+    load_tracker: Mutex<Option<(u64, u64)>>,
 }
 
 impl LinuxBackend {
     pub fn new() -> Self {
-        Self { sys_root: PathBuf::from("/sys") }
+        Self {
+            sys_root: PathBuf::from("/sys"),
+            load_tracker: Mutex::new(None),
+        }
     }
 
     pub fn with_sys_root(sys_root: impl Into<PathBuf>) -> Self {
-        Self { sys_root: sys_root.into() }
+        Self {
+            sys_root: sys_root.into(),
+            load_tracker: Mutex::new(None),
+        }
     }
 
     fn policy_dirs(&self) -> Result<Vec<PathBuf>, String> {
@@ -141,9 +149,25 @@ fn read_cpu_name() -> String {
         .unwrap_or_else(|| "Linux CPU".into())
 }
 
+fn parse_proc_stat(stat: &str) -> Option<(u64, u64)> {
+    let line = stat.lines().find(|l| l.starts_with("cpu "))?;
+    let vals: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let idle = vals[3].saturating_add(*vals.get(4).unwrap_or(&0));
+    let total: u64 = vals.iter().sum();
+    Some((idle, total))
+}
+
 impl Backend for LinuxBackend {
     fn telemetry(&self) -> Result<Telemetry, String> {
-        let cap_mhz = self.policy_dirs().ok().and_then(|dirs| {
+        let policies = self.policy_dirs().ok();
+        let cap_mhz = policies.as_ref().and_then(|dirs| {
             let p = dirs.first()?;
             let cur_khz = read_u32(&p.join("scaling_max_freq"))?;
             let hw_max_khz = read_u32(&p.join("cpuinfo_max_freq"));
@@ -153,6 +177,21 @@ impl Backend for LinuxBackend {
                 Some(cur_khz / 1000)
             }
         });
+        let live_mhz = policies.as_ref().and_then(|dirs| {
+            dirs.iter()
+                .filter_map(|p| read_u32(&p.join("scaling_cur_freq")))
+                .max()
+                .map(|khz| khz / 1000)
+        });
+        let cpu_load_pct = fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|s| parse_proc_stat(&s))
+            .and_then(|cur| {
+                let mut guard = self.load_tracker.lock().unwrap();
+                let pct = guard.and_then(|prev| crate::windows::cpu_load_from_deltas(prev, cur));
+                *guard = Some(cur);
+                pct
+            });
 
         let (temp_c, temp_source) = self
             .read_hwmon_temp()
@@ -165,6 +204,8 @@ impl Backend for LinuxBackend {
             temp_c,
             temp_source,
             cap_mhz,
+            live_mhz,
+            cpu_load_pct,
             power_source: self.read_power_source(),
         })
     }

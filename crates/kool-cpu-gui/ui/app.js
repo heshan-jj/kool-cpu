@@ -141,6 +141,8 @@ function renderSnapshot(s) {
   const capStr = s.cap_mhz != null ? `${(s.cap_mhz / 1000).toFixed(2)} GHz cap` : "Unlimited";
   const pwrSuffix = s.power_source === "Ac" ? " · AC" : s.power_source === "Battery" ? " · Battery" : "";
   $("cap-readout").textContent = `${capStr}${pwrSuffix}`;
+  $("live-clock").textContent = s.live_mhz != null ? `${(s.live_mhz / 1000).toFixed(2)} GHz` : "-- GHz";
+  $("cpu-load").textContent = s.cpu_load_pct != null ? `${Math.round(s.cpu_load_pct)}%` : "--%";
 
   if (s.history && s.history.length > 0) {
     const min = Math.min(...s.history);
@@ -152,6 +154,16 @@ function renderSnapshot(s) {
   }
 
   renderChart(s.history, s.auto_enabled, s.auto_cfg);
+
+  // Dynamic profile speeds
+  const qMhz = s.settings.quiet_mhz;
+  const bMhz = s.settings.balanced_mhz;
+  const qSeg = document.querySelector('.seg-btn[data-profile="quiet"]');
+  const bSeg = document.querySelector('.seg-btn[data-profile="balanced"]');
+  if (qSeg) qSeg.dataset.cap = String(qMhz);
+  if (bSeg) bSeg.dataset.cap = String(bMhz);
+  $("seg-quiet-label").textContent = `Quiet ${(qMhz / 1000).toFixed(1)} GHz`;
+  $("seg-balanced-label").textContent = `Balanced ${(bMhz / 1000).toFixed(1)} GHz`;
 
   // Segmented profile buttons
   const capKey = s.cap_mhz == null ? "none" : String(s.cap_mhz);
@@ -184,8 +196,19 @@ function renderSnapshot(s) {
   $("set-tray").checked = s.settings.show_in_tray;
   $("set-startup").checked = s.settings.run_on_startup;
   $("set-acdc").checked = s.settings.ac_dc_enabled;
+  $("set-hotkey").checked = s.settings.hotkey_enabled;
+  $("set-toast").checked = s.settings.toast_enabled;
   $("set-reset").checked = s.settings.reset_on_exit;
+  $("hotkey-badge").textContent = s.settings.hotkey;
   $("acdc-panel").classList.toggle("hidden", !s.settings.ac_dc_enabled);
+
+  if (document.activeElement?.closest("#profile-speeds-panel") == null) {
+    $("set-quiet-mhz").value = qMhz;
+    $("set-balanced-mhz").value = bMhz;
+  }
+
+  document.querySelectorAll('.mini-pill[data-profile="quiet"]').forEach((b) => { b.dataset.cap = String(qMhz); });
+  document.querySelectorAll('.mini-pill[data-profile="balanced"]').forEach((b) => { b.dataset.cap = String(bMhz); });
 
   const acKey = s.settings.ac_cap_mhz == null ? "none" : String(s.settings.ac_cap_mhz);
   const dcKey = s.settings.dc_cap_mhz == null ? "none" : String(s.settings.dc_cap_mhz);
@@ -314,7 +337,69 @@ $("set-light").addEventListener("change", (e) => invoke("update_setting", { key:
 $("set-tray").addEventListener("change", (e) => invoke("update_setting", { key: "show_in_tray", value: e.target.checked }));
 $("set-startup").addEventListener("change", (e) => invoke("update_setting", { key: "run_on_startup", value: e.target.checked }));
 $("set-acdc").addEventListener("change", (e) => invoke("update_setting", { key: "ac_dc_enabled", value: e.target.checked }));
+$("set-hotkey").addEventListener("change", (e) => invoke("update_setting", { key: "hotkey_enabled", value: e.target.checked }));
+$("set-toast").addEventListener("change", (e) => invoke("update_setting", { key: "toast_enabled", value: e.target.checked }));
 $("set-reset").addEventListener("change", (e) => invoke("update_setting", { key: "reset_on_exit", value: e.target.checked }));
+
+function saveProfileSpeeds() {
+  const clamp = (v, fb) => Math.max(800, Math.min(5500, Math.round(Number(v) || fb)));
+  const quietMhz = clamp($("set-quiet-mhz").value, 2400);
+  const balancedMhz = clamp($("set-balanced-mhz").value, 3100);
+  $("set-quiet-mhz").value = quietMhz;
+  $("set-balanced-mhz").value = balancedMhz;
+  invoke("set_profile_speeds", { quietMhz, balancedMhz });
+}
+$("set-quiet-mhz").addEventListener("change", saveProfileSpeeds);
+$("set-balanced-mhz").addEventListener("change", saveProfileSpeeds);
+
+let recordingHotkey = false;
+function stopHotkeyRecord() {
+  recordingHotkey = false;
+  const btn = $("record-hotkey-btn");
+  btn.textContent = "Record";
+  btn.classList.remove("recording");
+}
+function codeToShortcutKey(code) {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+  const map = {
+    Space: "Space", Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]",
+    Backslash: "\\", Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/", Backquote: "`",
+    ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
+    Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown", Insert: "Insert", Delete: "Delete",
+  };
+  return map[code] || null;
+}
+$("record-hotkey-btn").addEventListener("click", () => {
+  if (recordingHotkey) {
+    stopHotkeyRecord();
+    return;
+  }
+  recordingHotkey = true;
+  const btn = $("record-hotkey-btn");
+  btn.textContent = "Press keys...";
+  btn.classList.add("recording");
+});
+window.addEventListener("keydown", (e) => {
+  if (!recordingHotkey) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.key === "Escape") {
+    stopHotkeyRecord();
+    return;
+  }
+  if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
+  const keyToken = codeToShortcutKey(e.code);
+  const mods = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (!keyToken || mods.length === 0) return;
+  const shortcut = [...mods, keyToken].join("+");
+  stopHotkeyRecord();
+  invoke("set_hotkey", { shortcut });
+}, true);
 
 document.querySelectorAll(".mini-pills").forEach((group) => {
   const target = group.dataset.target;

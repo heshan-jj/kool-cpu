@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CAP_MHZ: u32 = 3100; // Balanced
 pub const DEFAULT_BATTERY_CAP_MHZ: u32 = 2400; // Quiet
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+K";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
@@ -16,6 +17,11 @@ pub struct AppSettings {
     pub ac_dc_enabled: bool,
     pub ac_cap_mhz: Option<u32>,
     pub dc_cap_mhz: Option<u32>,
+    pub hotkey_enabled: bool,
+    pub hotkey: String,
+    pub toast_enabled: bool,
+    pub quiet_mhz: u32,
+    pub balanced_mhz: u32,
     /// Remembered manual/profile cap (`None` = unlimited/Max). Defaults to Balanced (3100 MHz).
     pub last_cap_mhz: Option<u32>,
     /// Whether Auto Thermal Mode was enabled on last normal session.
@@ -33,6 +39,11 @@ impl Default for AppSettings {
             ac_dc_enabled: false,
             ac_cap_mhz: Some(DEFAULT_CAP_MHZ),
             dc_cap_mhz: Some(DEFAULT_BATTERY_CAP_MHZ),
+            hotkey_enabled: true,
+            hotkey: DEFAULT_HOTKEY.into(),
+            toast_enabled: true,
+            quiet_mhz: DEFAULT_BATTERY_CAP_MHZ,
+            balanced_mhz: DEFAULT_CAP_MHZ,
             last_cap_mhz: Some(DEFAULT_CAP_MHZ),
             last_auto_enabled: false,
             auto_cfg: AutoConfig::default(),
@@ -98,6 +109,19 @@ impl AppSettings {
                 "ac_dc_enabled" => s.ac_dc_enabled = b,
                 "ac_cap_mhz" => s.ac_cap_mhz = Self::parse_cap(v, s.ac_cap_mhz),
                 "dc_cap_mhz" => s.dc_cap_mhz = Self::parse_cap(v, s.dc_cap_mhz),
+                "hotkey_enabled" => s.hotkey_enabled = b,
+                "hotkey" if !v.is_empty() => s.hotkey = v.to_string(),
+                "toast_enabled" => s.toast_enabled = b,
+                "quiet_mhz" => {
+                    if let Ok(m) = v.parse::<u32>() {
+                        s.quiet_mhz = m.clamp(800, 5500);
+                    }
+                }
+                "balanced_mhz" => {
+                    if let Ok(m) = v.parse::<u32>() {
+                        s.balanced_mhz = m.clamp(800, 5500);
+                    }
+                }
                 "last_cap_mhz" => s.last_cap_mhz = Self::parse_cap(v, s.last_cap_mhz),
                 "last_auto_enabled" => s.last_auto_enabled = b,
                 "auto_high_c" => if let Ok(x) = v.parse() { s.auto_cfg.high_c = x; },
@@ -130,6 +154,11 @@ impl AppSettings {
              ac_dc_enabled={}\n\
              ac_cap_mhz={}\n\
              dc_cap_mhz={}\n\
+             hotkey_enabled={}\n\
+             hotkey={}\n\
+             toast_enabled={}\n\
+             quiet_mhz={}\n\
+             balanced_mhz={}\n\
              last_cap_mhz={}\n\
              last_auto_enabled={}\n\
              auto_high_c={}\n\
@@ -144,6 +173,11 @@ impl AppSettings {
             self.ac_dc_enabled,
             Self::fmt_cap(self.ac_cap_mhz),
             Self::fmt_cap(self.dc_cap_mhz),
+            self.hotkey_enabled,
+            self.hotkey,
+            self.toast_enabled,
+            self.quiet_mhz,
+            self.balanced_mhz,
             Self::fmt_cap(self.last_cap_mhz),
             self.last_auto_enabled,
             self.auto_cfg.high_c,
@@ -227,6 +261,11 @@ mod tests {
             ac_dc_enabled: true,
             ac_cap_mhz: None,
             dc_cap_mhz: Some(2400),
+            hotkey_enabled: false,
+            hotkey: "Ctrl+Shift+C".into(),
+            toast_enabled: false,
+            quiet_mhz: 2000,
+            balanced_mhz: 3300,
             last_cap_mhz: Some(2600),
             last_auto_enabled: true,
             auto_cfg: AutoConfig {

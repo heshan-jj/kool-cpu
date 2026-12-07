@@ -17,6 +17,10 @@ pub struct Telemetry {
     pub temp_source: String,
     /// Current cap in MHz, or `None` when unlimited.
     pub cap_mhz: Option<u32>,
+    /// Live measured CPU clock in MHz (like Task Manager).
+    pub live_mhz: Option<u32>,
+    /// Live CPU utilization percentage (0.0..=100.0).
+    pub cpu_load_pct: Option<f32>,
     pub power_source: PowerSource,
 }
 
@@ -165,6 +169,8 @@ mod tests {
                 temp_c: Some(60.0),
                 temp_source: "fake".into(),
                 cap_mhz: *self.applied.borrow().last().unwrap_or(&None),
+                live_mhz: Some(2400),
+                cpu_load_pct: Some(25.0),
                 power_source: PowerSource::Ac,
             })
         }

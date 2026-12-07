@@ -3,7 +3,7 @@
 
 use kool_cpu_core::{Backend, PowerSource, Telemetry};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 const BALANCED_GUID: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 const PLAN_NAME: &str = "kool-cpu";
@@ -11,12 +11,20 @@ const SUB: &str = "SUB_PROCESSOR";
 const FREQ_SETTINGS: &[&str] = &["PROCFREQMAX", "PROCFREQMAX1"];
 
 pub struct WindowsBackend {
-    cpu_name: OnceLock<String>,
+    cpu_info: OnceLock<(String, u32)>,
+    load_tracker: Mutex<Option<(u64, u64)>>,
+    #[cfg(target_os = "windows")]
+    pdh: Mutex<Option<perf::PdhClock>>,
 }
 
 impl WindowsBackend {
     pub fn new() -> Self {
-        Self { cpu_name: OnceLock::new() }
+        Self {
+            cpu_info: OnceLock::new(),
+            load_tracker: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            pdh: Mutex::new(None),
+        }
     }
 }
 
@@ -263,13 +271,155 @@ fn ensure_cooler_scheme() -> Result<String, String> {
     Ok(guid)
 }
 
-fn read_cpu_name() -> String {
-    let ps = "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()";
-    run("powershell", &["-NoProfile", "-Command", ps])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Windows CPU".into())
+fn read_cpu_info() -> (String, u32) {
+    let ps = "$c = Get-CimInstance Win32_Processor | Select-Object -First 1; Write-Output \"$($c.Name.Trim())|$($c.MaxClockSpeed)\"";
+    if let Ok(out) = run("powershell", &["-NoProfile", "-Command", ps]) {
+        if let Some((name, mhz)) = out.trim().split_once('|') {
+            if !name.is_empty() {
+                return (name.trim().to_string(), mhz.trim().parse().unwrap_or(0));
+            }
+        }
+    }
+    ("Windows CPU".into(), 0)
+}
+
+#[cfg(target_os = "windows")]
+mod perf {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn to_u64(&self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+
+    #[repr(C)]
+    struct PdhFmtCounterValue {
+        status: u32,
+        _pad: u32,
+        double_val: f64,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(data_source: *const u16, user_data: usize, query: *mut *mut c_void) -> u32;
+        fn PdhAddEnglishCounterW(
+            query: *mut c_void,
+            path: *const u16,
+            user_data: usize,
+            counter: *mut *mut c_void,
+        ) -> u32;
+        fn PdhCollectQueryData(query: *mut c_void) -> u32;
+        fn PdhGetFormattedCounterValue(
+            counter: *mut c_void,
+            format: u32,
+            counter_type: *mut u32,
+            value: *mut PdhFmtCounterValue,
+        ) -> u32;
+        fn PdhCloseQuery(query: *mut c_void) -> u32;
+    }
+
+    /// Reads `(idle, total)` system CPU ticks from `GetSystemTimes`.
+    pub fn system_cpu_ticks() -> Option<(u64, u64)> {
+        let mut idle = FileTime { low: 0, high: 0 };
+        let mut kernel = FileTime { low: 0, high: 0 };
+        let mut user = FileTime { low: 0, high: 0 };
+        // SAFETY: valid pointers to repr(C) FILETIME structs.
+        if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        // On Windows, kernel time includes idle time.
+        let i = idle.to_u64();
+        let total = kernel.to_u64().saturating_add(user.to_u64());
+        Some((i, total))
+    }
+
+    /// Live Task-Manager-style CPU clock via PDH `\Processor Information(_Total)\% Processor Performance`.
+    pub struct PdhClock {
+        query: *mut c_void,
+        counter: *mut c_void,
+    }
+
+    // SAFETY: PDH query/counter handles are only accessed behind a Mutex.
+    unsafe impl Send for PdhClock {}
+
+    impl PdhClock {
+        pub fn open() -> Option<Self> {
+            let mut query: *mut c_void = null_mut();
+            let mut counter: *mut c_void = null_mut();
+            let path: Vec<u16> = "\\Processor Information(_Total)\\% Processor Performance\0"
+                .encode_utf16()
+                .collect();
+            unsafe {
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query.is_null() {
+                    return None;
+                }
+                if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 || counter.is_null() {
+                    PdhCloseQuery(query);
+                    return None;
+                }
+                // Prime the first sample so the next read returns a valid delta.
+                let _ = PdhCollectQueryData(query);
+            }
+            Some(Self { query, counter })
+        }
+
+        pub fn sample_mhz(&self, base_mhz: u32) -> Option<u32> {
+            if base_mhz == 0 {
+                return None;
+            }
+            let mut val = PdhFmtCounterValue {
+                status: 0,
+                _pad: 0,
+                double_val: 0.0,
+            };
+            unsafe {
+                if PdhCollectQueryData(self.query) != 0 {
+                    return None;
+                }
+                if PdhGetFormattedCounterValue(self.counter, PDH_FMT_DOUBLE, null_mut(), &mut val) != 0 {
+                    return None;
+                }
+            }
+            if val.double_val > 0.0 && val.double_val < 1000.0 {
+                Some(((base_mhz as f64) * val.double_val / 100.0).round() as u32)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for PdhClock {
+        fn drop(&mut self) {
+            unsafe {
+                PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+/// Compute CPU utilization % from two `(idle, total)` tick snapshots.
+pub fn cpu_load_from_deltas(prev: (u64, u64), cur: (u64, u64)) -> Option<f32> {
+    let d_total = cur.1.saturating_sub(prev.1);
+    if d_total == 0 {
+        return None;
+    }
+    let d_idle = cur.0.saturating_sub(prev.0).min(d_total);
+    Some((((d_total - d_idle) as f64 / d_total as f64) * 100.0) as f32)
 }
 
 #[cfg(target_os = "windows")]
@@ -313,16 +463,46 @@ fn read_power_source() -> PowerSource {
 
 impl Backend for WindowsBackend {
     fn telemetry(&self) -> Result<Telemetry, String> {
+        let (cpu_name, base_mhz) = self.cpu_info.get_or_init(read_cpu_info);
         let cap_mhz = run("powercfg", &["/qh", "SCHEME_CURRENT", SUB, FREQ_SETTINGS[0]])
             .ok()
             .and_then(|out| parse_first_index(&out))
             .filter(|&v| v > 0);
         let (temp_c, temp_source) = pawnio::read_temp();
+
+        #[cfg(target_os = "windows")]
+        let (live_mhz, cpu_load_pct) = {
+            let live = {
+                let mut guard = self.pdh.lock().unwrap();
+                if guard.is_none() {
+                    *guard = perf::PdhClock::open();
+                }
+                guard.as_ref().and_then(|p| p.sample_mhz(*base_mhz))
+            };
+            let load = {
+                let mut guard = self.load_tracker.lock().unwrap();
+                let cur = perf::system_cpu_ticks();
+                let pct = match (*guard, cur) {
+                    (Some(prev), Some(now)) => cpu_load_from_deltas(prev, now),
+                    _ => None,
+                };
+                if cur.is_some() {
+                    *guard = cur;
+                }
+                pct
+            };
+            (live, load)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (live_mhz, cpu_load_pct) = (None, None);
+
         Ok(Telemetry {
-            cpu_name: self.cpu_name.get_or_init(read_cpu_name).clone(),
+            cpu_name: cpu_name.clone(),
             temp_c,
             temp_source,
             cap_mhz,
+            live_mhz,
+            cpu_load_pct,
             power_source: read_power_source(),
         })
     }
@@ -381,6 +561,12 @@ Power Scheme GUID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee  (cooler)
     fn parses_hex_index() {
         let out = "  Current AC Power Setting Index: 0x00000c1c\n";
         assert_eq!(parse_first_index(out), Some(3100));
+    }
+
+    #[test]
+    fn computes_cpu_load_percentage() {
+        assert!((cpu_load_from_deltas((100, 200), (175, 300)).unwrap() - 25.0).abs() < 1e-4);
+        assert_eq!(cpu_load_from_deltas((100, 200), (100, 200)), None);
     }
 
     #[test]
